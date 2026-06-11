@@ -16,6 +16,8 @@ import inspect
 from functools import wraps
 
 from dlt.common import logger
+from dlt.common.json import json
+from dlt.common.utils import digest128
 from dlt.common.data_types.typing import TDataType
 from dlt.common.exceptions import (
     PipelineStateNotAvailable,
@@ -332,7 +334,11 @@ class Incremental(
         return new
 
     def advance(self, last_value: TCursorValue) -> Self:
-        """Set `cached_state["last_value"]` and opt out of framework row filtering."""
+        """Set `last_value` in state and opt out of framework row filtering.
+
+        For a unique, stateful cursor also records the row at `last_value` as loaded, so
+        the next run skips it instead of replaying it.
+        """
         if self._cached_state is None:
             raise RuntimeError(
                 "advance() requires that bind() got called and pipeline state is available"
@@ -340,9 +346,35 @@ class Incremental(
 
         if last_value is not None:
             self._current_last_value = self._cached_state["last_value"] = last_value
-            self._cached_state["unique_hashes"] = []
+            if self.end_value is None and self.is_unique_cursor():
+                self._cached_state["unique_hashes"] = [self.cursor_value_hash(last_value)]
+            else:
+                self._cached_state["unique_hashes"] = []
         self._advanced = True
         return self
+
+    def is_unique_cursor(self) -> bool:
+        """True when the primary key is exactly the cursor column, so cursor values are unique."""
+        pk = self.primary_key
+        if not pk or callable(pk):
+            return False
+        cursor = self.get_cursor_column_name()
+        if not cursor:
+            return False
+        return ([pk] if isinstance(pk, str) else list(pk)) == [cursor]
+
+    @staticmethod
+    def cursor_value_hash(value: Any) -> str:
+        """Dedup hash of a cursor value; matches the row transform's unique hash when the
+        primary key is the cursor column, so SQL and row incremental modes interoperate."""
+        return digest128(json.dumps(value, sort_keys=True))
+
+    def boundary_consumed(self) -> bool:
+        """True when state marks the row at `last_value` as already loaded."""
+        state = self._cached_state
+        if not state or not state.get("unique_hashes"):
+            return False
+        return self.cursor_value_hash(state["last_value"]) in state["unique_hashes"]
 
     def get_cursor_column_name(self) -> Optional[str]:
         """Return the name of the cursor column if the cursor path resolves to a single column"""
@@ -374,26 +406,17 @@ class Incremental(
                 # raw start as persisted into state by bind()
                 lower = s.get("start_value")
 
-            if upper is None:
-                # _current_last_value may be none if incremental didn't advance or there were no rows
-                if self._cached_state is not None and self._current_last_value is None:
-                    pass
-                else:
-                    upper = self.last_value
+            # standalone instance (state read via get_state) or advanced value pins the
+            # upper; when bound but not advanced, live row filtering owns the upper
+            if upper is None and (
+                self._cached_state is None or self._current_last_value is not None
+            ):
+                upper = self.last_value
 
         except (IncrementalUnboundError, SourceSectionNotAvailable, PipelineStateNotAvailable):
             # unbound: no state to read from. lag needs a live last_value to step
             # back from — there is none — so it is a no-op here regardless of self.lag
             lower = self.initial_value
-
-        # if self._cached_state is None:
-
-        # elif apply_lag:
-
-        #     lower = self.start_value
-        # else:
-        #     # raw start as persisted into state by bind()
-        #     lower = self._cached_state.get("start_value")
         return lower, upper
 
     def on_resolved(self) -> None:

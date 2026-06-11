@@ -622,8 +622,9 @@ class ModelIncremental(IncrementalTransform):
         # advance=True pins the upper bound and advances state; with end_value set
         # it uses end_value directly, otherwise computes MAX/MIN over the filtered relation
         result = relation.incremental(self._incremental, advance=True)
-        # mirror the advanced value so Incremental.__call__ write-back preserves it
+        # mirror state advanced by apply_incremental so Incremental.__call__ write-back preserves it
         self.last_value = self._incremental.last_value
+        self.unique_hashes = set(self._incremental._cached_state["unique_hashes"])
         # framework-driven advance, not user-driven: clear the flag so subsequent
         # relations yielded by the same resource get filtered too
         self._incremental._advanced = False
